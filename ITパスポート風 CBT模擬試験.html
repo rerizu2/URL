@@ -1268,26 +1268,35 @@ $("mLogout").onclick=()=>{
   monitorPeers.clear(); show("login");
 };
 
-// ログイン処理を上書き：利用者IDが「教員監督」の場合は監督ログイン
 $("loginBtn").onclick=async()=>{
-  const n=$("inNo").value.trim(), i=$("inId").value.trim(), c=$("inCode").value.trim();
+  const n=$("inNo").value.trim(),i=$("inId").value.trim(),c=$("inCode").value.trim();
+  // 教員監督ログインだけを追加し、元の試験作成・編集ログインは維持
   if(i==="教員監督") {
     if(!/^\d{4}$/.test(n) || !c) return ask("教員監督ログインには、クラス番号4桁と試験コードが必要です。",null);
     try { await teacherLogin(n,c); }
     catch(e) { ask(e.message||String(e),null); }
     return;
   }
-  // 元の受験者・試験作成者ログイン処理を踏襲
-  if(!n || !i || !c) return ask("受験番号・氏名・確認コードをすべて入力してください。",null);
-  if(SHEET) {
+  if(!n&&i==="00000"&&c==="1234")return openEditor(null);
+  if(SHEET){
+    if(n&&i){
+      const e=await post("edit",{creds:{no:n,id:i,code:c}});
+      if(e.ok&&e.exam){e.exam.auth={no:n,id:i,code:c};return openEditor(e.exam)}
+    }
+    if(!c)return ask("確認コードを入力してください。",null);
     const o=await post("open",{code:c});
-    if(!o.ok||!o.exam) return ask(o.error==="used"?"この確認コードはすでに使用されています。":"確認コードが正しくありません。",null);
-    EX=Object.assign(cp(DEF),o.exam); applyExam(); examCode=c; consent(); return;
+    if(o.error==="used")return ask("この確認コードはすでに使用されています。",null);
+    if(!o.ok||!o.exam){if(await openHX(c))return;return ask(o.error==="net"||!o.error?"スプレッドシートに接続できませんでした。":"確認コードが正しくありません。",null)}
+    EX=Object.assign(cp(DEF),o.exam);applyExam();examCode=c;return consent();
   }
   const exams=await loadExams();
-  const ex=exams.find(e=>(e.codes||[]).some(x=>String(x.c)===c));
-  if(!ex) return ask("確認コードが正しくありません。",null);
-  EX=ex; applyExam(); examCode=c; consent();
+  const mine=n&&exams.find(e=>e.creds&&e.creds.no===n&&e.creds.id===i&&e.creds.code===c);
+  if(mine)return openEditor(mine);
+  if(!c)return ask("確認コードを入力してください。",null);
+  const ex=exams.find(e=>(e.codes||[]).some(x=>x.c===c));
+  if(!ex){if(await openHX(c))return;return ask("確認コードが正しくありません。",null)}
+  if(ex.once&&await codeUsed(ex,c))return ask("この確認コードはすでに使用されています。",null);
+  EX=ex;applyExam();examCode=c;consent();
 };
 
 // 試験画面に共有状態を表示
