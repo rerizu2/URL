@@ -279,6 +279,36 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
 
 </div>
 
+<!-- 教員監督画面 -->
+<section id="monitor" class="hidden">
+  <div class="tbar">CBT 模擬試験　教員監督</div>
+  <div class="head">
+    <span class="logo">CBT</span><span class="ttl">教員監督ダッシュボード</span>
+    <div class="hr">クラス：<b id="mClass"></b>　<span id="mState">接続中</span></div>
+    <button class="btn org" id="mLogout">監督を終了</button>
+  </div>
+  <div class="body">
+    <p>この画面には、認証したクラスの受験者だけが表示されます。映像はWebRTCで受験者端末から直接配信されます。</p>
+    <div id="mSummary" class="wn">受験者を確認しています…</div>
+    <div id="mGrid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px"></div>
+  </div>
+</section>
+
+<div id="shareGate" class="hidden" style="position:fixed;z-index:9999;inset:0;background:#10151f;color:#fff;display:flex;align-items:center;justify-content:center;padding:20px">
+  <div style="max-width:560px;text-align:center">
+    <h2>画面共有が停止されました</h2>
+    <p>監督者への画面共有が確認できるまで、試験は一時停止されています。</p>
+    <button class="btn big org" id="shareAgain">全画面共有を再開</button>
+  </div>
+</div>
+<style>
+#monitor video{width:100%;aspect-ratio:16/9;background:#111;object-fit:contain;border:1px solid #555}
+.mcard{border:1px solid var(--line);background:var(--panel);padding:10px;border-radius:6px;min-width:0}
+.mmeta{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:.88rem;margin-bottom:6px}
+.moffline{aspect-ratio:16/9;background:#202632;color:#fff;display:grid;place-items:center}
+#shareGate.hidden{display:none!important}
+</style>
+
 <dialog id="dlg">
   <p id="dlgMsg"></p>
   <div id="dlgX"></div>
@@ -327,7 +357,7 @@ applyExam();
 
 /* ===== 作成・編集モード ===== */
 /* Googleスプレッドシート連携：Apps Script のウェブアプリURLを設定（または config.json の sheetUrl） */
-const SHEET_URL="https://script.google.com/macros/s/AKfycbzpRdgcgTv69j2eCZgCqpmTaDI8YmfyHFuIcsVMvjrmP4THDHFhl4IV017_QyTxtrQ/exec";
+const SHEET_URL="https://script.google.com/macros/s/AKfycbynj_TwIo9hKqXhRmxvFLHL1xUG_4dY4ipiLF184ldDBhvzKkcXRY9l9gyILj0hTfnf/exec";
 let SHEET=SHEET_URL;
 async function post(action,body){
   try{
@@ -1015,6 +1045,258 @@ function finish(){
 }
 $("bView").onclick=()=>$("review").classList.toggle("hidden");
 $("bClose").onclick=()=>show("login");
+
+/* ===== 全画面共有・教員監督拡張 =====
+   必須：SHEET_URL にデプロイ済みGASの /exec URLを設定。
+   getDisplayMedia の displaySurface=monitor を厳格に確認します。
+*/
+const MONITOR_CLASS_RE = /^\d{4}$/;
+let monitorAuth = null;
+let shareStream = null;
+let sharePeer = null;
+let shareSession = null;
+let monitorPoll = null;
+let studentPoll = null;
+let monitorPeers = new Map();
+let sharePaused = false;
+
+function monitorApi(action, data={}) {
+  return post(action, data);
+}
+function makeToken() {
+  const a = new Uint8Array(24);
+  crypto.getRandomValues(a);
+  return [...a].map(x=>x.toString(16).padStart(2,"0")).join("");
+}
+function monitorEsc(s) { return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+
+async function acquireWholeMonitor() {
+  if (!navigator.mediaDevices?.getDisplayMedia) throw new Error("このブラウザは画面共有に対応していません。");
+  const stream = await navigator.mediaDevices.getDisplayMedia({
+    video: {displaySurface:"monitor", frameRate:{ideal:12,max:20}},
+    audio:false,
+    selfBrowserSurface:"exclude",
+    surfaceSwitching:"exclude",
+    monitorTypeSurfaces:"include"
+  });
+  const track = stream.getVideoTracks()[0];
+  const settings = track?.getSettings?.() || {};
+  // displaySurface が monitor と明示されないブラウザでは安全側に倒して拒否
+  if (!track || settings.displaySurface !== "monitor") {
+    stream.getTracks().forEach(t=>t.stop());
+    throw new Error("モニター全体の共有を確認できませんでした。共有画面の選択で「画面全体／モニター」を選んでください。");
+  }
+  return stream;
+}
+
+async function signalSend(to, type, payload) {
+  if (!shareSession) return;
+  const r = await monitorApi("monitorSignalPut", {
+    sessionId:shareSession, token:shareSession, to, type, payload
+  });
+  if (!r.ok) throw new Error(r.error || "監視通信の送信に失敗しました。");
+}
+async function signalRead(role) {
+  const r = await monitorApi("monitorSignalGet", {
+    sessionId:shareSession, token:shareSession, role
+  });
+  return r.ok ? (r.messages||[]) : [];
+}
+async function addStudentIce(candidate) {
+  if (candidate) await signalSend("teacher","ice",candidate.toJSON ? candidate.toJSON() : candidate);
+}
+async function connectToTeacher() {
+  if (!shareStream || !shareSession) return;
+  if (sharePeer) { try{sharePeer.close()}catch(e){} }
+  const pc = new RTCPeerConnection({iceServers:[{urls:"stun:stun.l.google.com:19302"}]});
+  sharePeer = pc;
+  shareStream.getTracks().forEach(t=>pc.addTrack(t,shareStream));
+  pc.onicecandidate = e => { if(e.candidate) addStudentIce(e.candidate).catch(console.error); };
+  pc.onconnectionstatechange = () => {
+    const s = pc.connectionState;
+    const el = document.getElementById("studentShareState");
+    if(el) el.textContent = s==="connected" ? "教員へ配信中" : "教員への接続："+s;
+  };
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  await signalSend("teacher","offer",pc.localDescription);
+}
+async function startStudentSharing() {
+  shareStream = await acquireWholeMonitor();
+  shareStream.getVideoTracks()[0].addEventListener("ended", onShareStopped, {once:true});
+  shareSession = makeToken();
+  const cls = clsOf(examKey);
+  const r = await monitorApi("monitorJoin", {
+    sessionId:shareSession, token:shareSession, examId:EX.id,
+    classNo:cls, no:examKey, name:examName, code:examCode
+  });
+  if (!r.ok) {
+    shareStream.getTracks().forEach(t=>t.stop()); shareStream=null;
+    throw new Error(r.error || "教員監督セッションに登録できませんでした。");
+  }
+  await connectToTeacher();
+  studentPoll = setInterval(pollStudentSignals, 1200);
+  setInterval(()=> {
+    if(shareSession) monitorApi("monitorHeartbeat",{sessionId:shareSession,token:shareSession}).catch(()=>{});
+  }, 5000);
+  return true;
+}
+async function pollStudentSignals() {
+  if (!shareSession || !sharePeer) return;
+  const messages = await signalRead("student");
+  for (const m of messages) {
+    try {
+      if (m.type==="answer") await sharePeer.setRemoteDescription(m.payload);
+      if (m.type==="ice" && m.payload) await sharePeer.addIceCandidate(m.payload);
+    } catch(e) { console.warn("監視シグナル処理:",e); }
+  }
+}
+function onShareStopped() {
+  if (!shareSession) return;
+  sharePaused = true;
+  if (typeof tid!=="undefined" && tid) { clearInterval(tid); tid=null; }
+  if (typeof deadline!=="undefined") deadline=0;
+  if (typeof remain==="number") {
+    $("rm").textContent=Math.floor(remain/60); $("rs").textContent=pad(remain%60);
+  }
+  $("shareGate").classList.remove("hidden");
+  monitorApi("monitorLeave",{sessionId:shareSession,token:shareSession}).catch(()=>{});
+}
+async function resumeStudentSharing() {
+  try {
+    const old=shareSession;
+    if(old) await monitorApi("monitorLeave",{sessionId:old,token:old});
+    shareSession=null;
+    if(shareStream) shareStream.getTracks().forEach(t=>t.stop());
+    await startStudentSharing();
+    $("shareGate").classList.add("hidden");
+    if (document.getElementById("exam") && !$("exam").classList.contains("hidden")) {
+      deadline=Date.now()+remain*1000;
+      tick(); tid=setInterval(tick,1000);
+    }
+    sharePaused=false;
+  } catch(e) { alert(e.message || String(e)); }
+}
+$("shareAgain").onclick=resumeStudentSharing;
+
+// 既存の start() を置き換え、同意後でも全画面共有が成立しない限り開始しない
+start = async function() {
+  const te=endTs();
+  if(te && Date.now()>=te) return ask("この試験の受付は終了しました。",null);
+  examNo=$("inNo").value.trim();
+  examName=$("inId").value.trim();
+  examKey=$("inNo").value.trim();
+  if(!examKey || !examName) return ask("受験番号と氏名を入力してください。",null);
+  if(!MONITOR_CLASS_RE.test(clsOf(examKey))) return ask("受験番号の先頭4桁にクラス番号を入力してください。",null);
+  attemptId="A"+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
+  try {
+    await startStudentSharing();
+    const t=startTs();
+    if(t && Date.now()<t) return showWait(t);
+    begin();
+  } catch(e) {
+    if(shareStream) shareStream.getTracks().forEach(t=>t.stop());
+    shareStream=null; shareSession=null;
+    ask("全画面共有を開始できないため、試験を開始できません。\n"+(e.message||e),null);
+  }
+};
+
+// 教員：認証後、クラスに属するセッションだけをポーリングして表示
+async function teacherLogin(classNo, testCode) {
+  const r=await monitorApi("monitorAuth",{classNo, userId:"教員監督", testCode});
+  if(!r.ok) throw new Error(r.error||"教員認証に失敗しました。");
+  monitorAuth={classNo, token:r.token, examId:r.examId};
+  $("mClass").textContent=classNo;
+  show("monitor");
+  await refreshTeacherSessions();
+  monitorPoll=setInterval(refreshTeacherSessions,1800);
+  return true;
+}
+async function refreshTeacherSessions() {
+  if(!monitorAuth) return;
+  const r=await monitorApi("monitorList",monitorAuth);
+  if(!r.ok) { $("mState").textContent="認証エラー"; return; }
+  const rows=r.sessions||[];
+  $("mSummary").textContent=`受験中・共有登録：${rows.length}人`;
+  $("mState").textContent="最終更新 "+new Date().toLocaleTimeString("ja-JP");
+  const grid=$("mGrid");
+  const alive=new Set(rows.map(x=>x.sessionId));
+  for(const [id,pc] of monitorPeers) if(!alive.has(id)){pc.close();monitorPeers.delete(id);}
+  grid.innerHTML=rows.map(x=>`<div class="mcard" id="mc-${monitorEsc(x.sessionId)}">
+    <div class="mmeta"><b>${monitorEsc(x.name)}（${monitorEsc(x.no)}）</b><span>${monitorEsc(x.status||"共有待機")}</span></div>
+    <div class="moffline" id="mv-${monitorEsc(x.sessionId)}">映像接続中…</div>
+  </div>`).join("") || "<p>現在、受験者の監視セッションはありません。</p>";
+  // 既存接続のvideo DOMが再描画で消えるため、接続済み映像を再配置
+  for (const [id,pc] of monitorPeers) {
+    const v=$("mv-"+id);
+    if(v && pc._video) { v.replaceWith(pc._video); }
+  }
+  const sig=await monitorApi("monitorTeacherSignals",{classNo:monitorAuth.classNo,token:monitorAuth.token});
+  for(const m of (sig.messages||[])) {
+    if(m.type!=="offer") continue;
+    try { await acceptStudentOffer(m); } catch(e){console.warn(e);}
+  }
+}
+async function acceptStudentOffer(m) {
+  const id=m.sessionId;
+  if(monitorPeers.has(id)) return;
+  const pc=new RTCPeerConnection({iceServers:[{urls:"stun:stun.l.google.com:19302"}]});
+  monitorPeers.set(id,pc);
+  pc.onicecandidate=e=>{if(e.candidate) monitorApi("monitorTeacherSignalPut",{classNo:monitorAuth.classNo,token:monitorAuth.token,sessionId:id,type:"ice",payload:e.candidate.toJSON()}).catch(()=>{});};
+  pc.ontrack=e=>{
+    let v=$("mv-"+id);
+    if(!v) return;
+    const video=document.createElement("video");
+    video.autoplay=true; video.playsInline=true; video.muted=true;
+    video.srcObject=e.streams[0]; pc._video=video; v.replaceWith(video);
+  };
+  await pc.setRemoteDescription(m.payload);
+  const answer=await pc.createAnswer();
+  await pc.setLocalDescription(answer);
+  await monitorApi("monitorTeacherSignalPut",{classNo:monitorAuth.classNo,token:monitorAuth.token,sessionId:id,type:"answer",payload:pc.localDescription});
+  // ICEを受験者側から取得
+  const poll=setInterval(async()=>{
+    if(pc.connectionState==="closed"||!monitorPeers.has(id)){clearInterval(poll);return;}
+    const z=await monitorApi("monitorTeacherSignalGet",{classNo:monitorAuth.classNo,token:monitorAuth.token,sessionId:id});
+    for(const c of (z.messages||[])) if(c.type==="ice") try{await pc.addIceCandidate(c.payload)}catch(e){}
+  },1000);
+}
+$("mLogout").onclick=()=>{
+  if(monitorPoll) clearInterval(monitorPoll);
+  monitorPoll=null; monitorAuth=null;
+  for(const pc of monitorPeers.values()) pc.close();
+  monitorPeers.clear(); show("login");
+};
+
+// ログイン処理を上書き：利用者IDが「教員監督」の場合は監督ログイン
+$("loginBtn").onclick=async()=>{
+  const n=$("inNo").value.trim(), i=$("inId").value.trim(), c=$("inCode").value.trim();
+  if(i==="教員監督") {
+    if(!/^\d{4}$/.test(n) || !c) return ask("教員監督ログインには、クラス番号4桁と試験コードが必要です。",null);
+    try { await teacherLogin(n,c); }
+    catch(e) { ask(e.message||String(e),null); }
+    return;
+  }
+  // 元の受験者・試験作成者ログイン処理を踏襲
+  if(!n || !i || !c) return ask("受験番号・氏名・確認コードをすべて入力してください。",null);
+  if(SHEET) {
+    const o=await post("open",{code:c});
+    if(!o.ok||!o.exam) return ask(o.error==="used"?"この確認コードはすでに使用されています。":"確認コードが正しくありません。",null);
+    EX=Object.assign(cp(DEF),o.exam); applyExam(); examCode=c; consent(); return;
+  }
+  const exams=await loadExams();
+  const ex=exams.find(e=>(e.codes||[]).some(x=>String(x.c)===c));
+  if(!ex) return ask("確認コードが正しくありません。",null);
+  EX=ex; applyExam(); examCode=c; consent();
+};
+
+// 試験画面に共有状態を表示
+const shareStatus=document.createElement("span");
+shareStatus.id="studentShareState";
+shareStatus.style.cssText="font-size:.82rem;font-weight:700;color:var(--ok)";
+const topBar=document.querySelector("#exam .top");
+if(topBar) topBar.append(shareStatus);
+
 </script>
 </body>
 </html>
